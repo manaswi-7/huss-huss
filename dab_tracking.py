@@ -31,6 +31,11 @@ MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
     "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 )
+HAND_MODEL_PATH = APP_DIR / "hand_landmarker.task"
+HAND_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
+)
 SOUND_PATH = APP_DIR / "HUSSHUSS.MP3"
 
 # MediaPipe Pose landmark indices.
@@ -68,6 +73,27 @@ def download_model() -> None:
             temporary.unlink(missing_ok=True)
         raise RuntimeError(
             "Could not download the Pose Landmarker model. "
+            "Check your internet connection and run the program again."
+        )
+
+
+def download_hand_model() -> None:
+    """Download the official MediaPipe Hand Landmarker model once."""
+    if HAND_MODEL_PATH.exists() and HAND_MODEL_PATH.stat().st_size > 100_000:
+        return
+    print("Downloading MediaPipe Hand Landmarker model...")
+    temporary = HAND_MODEL_PATH.with_suffix(".download")
+    try:
+        urllib.request.urlretrieve(HAND_MODEL_URL, temporary)
+        if temporary.stat().st_size < 100_000:
+            raise RuntimeError("Downloaded hand model is unexpectedly small.")
+        temporary.replace(HAND_MODEL_PATH)
+        print(f"Hand model saved to: {HAND_MODEL_PATH}")
+    except Exception:
+        if temporary.exists():
+            temporary.unlink(missing_ok=True)
+        raise RuntimeError(
+            "Could not download the Hand Landmarker model. "
             "Check your internet connection and run the program again."
         )
 
@@ -112,6 +138,22 @@ def put_text(frame, text, xy, scale=0.55, color=WHITE, thickness=1):
     )
 
 
+def draw_hand_box(frame, hand_landmarks, width, height, label, color):
+    """Draw a tight tracking rectangle around all 21 landmarks of a detected hand."""
+    coords = np.array(
+        [[lm.x * width, lm.y * height] for lm in hand_landmarks],
+        dtype=np.float32,
+    )
+    x1, y1 = np.floor(coords.min(axis=0) - 12).astype(int)
+    x2, y2 = np.ceil(coords.max(axis=0) + 12).astype(int)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(width - 1, x2), min(height - 1, y2)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
+    wrist = tuple(coords[0].astype(int))
+    cv2.circle(frame, wrist, 5, color, -1, cv2.LINE_AA)
+    put_text(frame, label, (x1, max(20, y1 - 9)), 0.48, color, 1)
+
+
 def draw_tracking_box(frame, wrist, elbow, shoulder, label, color):
     """Draw a compact arm/wrist tracking box from real pose landmarks."""
     if wrist is None:
@@ -142,6 +184,7 @@ def draw_tracking_box(frame, wrist, elbow, shoulder, label, color):
 class HUSSHUSSDetector:
     def __init__(self):
         download_model()
+        download_hand_model()
         options = vision.PoseLandmarkerOptions(
             base_options=python.BaseOptions(model_asset_path=str(MODEL_PATH)),
             running_mode=vision.RunningMode.VIDEO,
@@ -151,6 +194,16 @@ class HUSSHUSSDetector:
             min_tracking_confidence=0.50,
         )
         self.landmarker = vision.PoseLandmarker.create_from_options(options)
+
+        hand_options = vision.HandLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=str(HAND_MODEL_PATH)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=2,
+            min_hand_detection_confidence=0.50,
+            min_hand_presence_confidence=0.50,
+            min_tracking_confidence=0.50,
+        )
+        self.hand_landmarker = vision.HandLandmarker.create_from_options(hand_options)
 
         self.sound_ready = False
         try:
@@ -392,22 +445,39 @@ class HUSSHUSSDetector:
                 timestamp_ms = max(timestamp_ms, self.last_timestamp_ms + 1)
                 self.last_timestamp_ms = timestamp_ms
                 result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
+                hand_result = self.hand_landmarker.detect_for_video(mp_image, timestamp_ms)
 
                 self.last_speed = 0.0
+                tracked_hands = set()
+                if hand_result.hand_landmarks:
+                    for hand_index, hand in enumerate(hand_result.hand_landmarks):
+                        side = "Right"
+                        if hand_index < len(hand_result.handedness):
+                            categories = hand_result.handedness[hand_index]
+                            if categories:
+                                side = categories[0].category_name.title()
+                        color = GREEN if side == "Left" else PURPLE
+                        draw_hand_box(frame, hand, width, height, side, color)
+                        tracked_hands.add(side)
+
                 if result.pose_landmarks:
                     landmarks = result.pose_landmarks[0]
                     p = self.get_pose_points(landmarks, width, height)
                     self.update_wrist_speeds(p, now)
                     self.detect_gestures(p, now)
 
-                    draw_tracking_box(
-                        frame, p["left_wrist"], p["left_elbow"],
-                        p["left_shoulder"], "Left", GREEN
-                    )
-                    draw_tracking_box(
-                        frame, p["right_wrist"], p["right_elbow"],
-                        p["right_shoulder"], "Right", PURPLE
-                    )
+                    # If the hand model temporarily loses a hand, retain a
+                    # visible wrist/arm tracking box from the pose landmarks.
+                    if "Left" not in tracked_hands:
+                        draw_tracking_box(
+                            frame, p["left_wrist"], p["left_elbow"],
+                            p["left_shoulder"], "Left", GREEN
+                        )
+                    if "Right" not in tracked_hands:
+                        draw_tracking_box(
+                            frame, p["right_wrist"], p["right_elbow"],
+                            p["right_shoulder"], "Right", PURPLE
+                        )
 
                     # Arm skeleton lines make the tracked wrist-to-shoulder
                     # relationship visible without obscuring the camera feed.
@@ -433,6 +503,7 @@ class HUSSHUSSDetector:
             camera.release()
             cv2.destroyAllWindows()
             self.landmarker.close()
+            self.hand_landmarker.close()
             if pygame.mixer.get_init():
                 pygame.mixer.quit()
 
