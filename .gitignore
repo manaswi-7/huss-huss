@@ -1,0 +1,8 @@
+# Local training data and generated model artifacts
+training_data.npz
+dab_classifier.joblib
+pose_landmarker_lite.task
+hand_landmarker.task
+*.download
+__pycache__/
+.venv/
