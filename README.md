@@ -1,6 +1,6 @@
 # HUSS HUSS Detector
 
-Real-time webcam pose tracking and dab-gesture detector for Windows 10/11.
+Real-time webcam hand-and-arm tracking and dab-gesture detector for Windows 10/11. It combines MediaPipe Pose Landmarker (body joints and arm movement) with MediaPipe Hand Landmarker (21 landmarks per detected hand).
 
 ## Requirements
 
@@ -32,7 +32,7 @@ Place the optional sound file at the repository root with the exact name `HUSSHU
 python dab_tracking.py
 ```
 
-Press **Q** to exit. The model file `pose_landmarker_lite.task` is downloaded automatically beside the script the first time it runs.
+Press **Q** to exit. Both model files (`pose_landmarker_lite.task` and `hand_landmarker.task`) are downloaded automatically beside the script the first time it runs.
 
 ## Notes
 
