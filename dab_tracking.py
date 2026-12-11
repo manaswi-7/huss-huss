@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 import cv2
+import joblib
 import mediapipe as mp
 import numpy as np
 import pygame
@@ -37,6 +38,8 @@ HAND_MODEL_URL = (
     "hand_landmarker/float16/1/hand_landmarker.task"
 )
 SOUND_PATH = APP_DIR / "HUSSHUSS.MP3"
+CLASSIFIER_PATH = APP_DIR / "dab_classifier.joblib"
+SEQUENCE_LENGTH = 30
 
 # MediaPipe Pose landmark indices.
 NOSE = 0
@@ -138,6 +141,23 @@ def put_text(frame, text, xy, scale=0.55, color=WHITE, thickness=1):
     )
 
 
+def pose_sequence_features(landmarks):
+    """Match the normalized 33-landmark feature layout used by the collector."""
+    if not landmarks or len(landmarks) < 33:
+        return None
+    pts = np.array(
+        [[p.x, p.y, p.z, getattr(p, "visibility", 1.0)] for p in landmarks],
+        dtype=np.float32,
+    )
+    center = (pts[11, :3] + pts[12, :3]) / 2.0
+    scale = max(float(np.linalg.norm(pts[11, :2] - pts[12, :2])), 0.04)
+    pts[:, 0] = (pts[:, 0] - center[0]) / scale
+    pts[:, 1] = (pts[:, 1] - center[1]) / scale
+    pts[:, 2] = (pts[:, 2] - center[2]) / scale
+    pts[:, 3] = np.clip(pts[:, 3], 0.0, 1.0)
+    return pts.reshape(-1)
+
+
 def draw_hand_box(frame, hand_landmarks, width, height, label, color):
     """Draw a tight tracking rectangle around all 21 landmarks of a detected hand."""
     coords = np.array(
@@ -204,6 +224,17 @@ class HUSSHUSSDetector:
             min_tracking_confidence=0.50,
         )
         self.hand_landmarker = vision.HandLandmarker.create_from_options(hand_options)
+
+        self.classifier = None
+        self.classifier_sequence = deque(maxlen=SEQUENCE_LENGTH)
+        self.classifier_scores = deque(maxlen=5)
+        self.trained_dab = False
+        if CLASSIFIER_PATH.exists():
+            try:
+                self.classifier = joblib.load(CLASSIFIER_PATH)
+                print("Loaded trained dab classifier.")
+            except Exception as exc:
+                print(f"Could not load trained classifier; using pose fallback: {exc}")
 
         self.sound_ready = False
         try:
@@ -297,7 +328,7 @@ class HUSSHUSSDetector:
 
         left_dab = left_wrist_near_face and left_arm_bent and left_other_extended
         right_dab = right_wrist_near_face and right_arm_bent and right_other_extended
-        full_dab = left_dab or right_dab
+        full_dab = self.trained_dab if self.classifier is not None else (left_dab or right_dab)
 
         # Half-dab: a single wrist crosses the body below shoulder height.
         torso_mid_x = float((ls[0] + rs[0]) * 0.5)
@@ -464,6 +495,19 @@ class HUSSHUSSDetector:
                     landmarks = result.pose_landmarks[0]
                     p = self.get_pose_points(landmarks, width, height)
                     self.update_wrist_speeds(p, now)
+                    if self.classifier is not None:
+                        features = pose_sequence_features(landmarks)
+                        if features is not None:
+                            self.classifier_sequence.append(features)
+                        if len(self.classifier_sequence) == SEQUENCE_LENGTH:
+                            sample = np.asarray(self.classifier_sequence, dtype=np.float32).reshape(1, -1)
+                            probabilities = self.classifier.predict_proba(sample)[0]
+                            classes = list(self.classifier.classes_)
+                            dab_probability = float(probabilities[classes.index(1)]) if 1 in classes else 0.0
+                            self.classifier_scores.append(dab_probability)
+                            self.trained_dab = float(np.mean(self.classifier_scores)) >= 0.75
+                        else:
+                            self.trained_dab = False
                     self.detect_gestures(p, now)
 
                     # If the hand model temporarily loses a hand, retain a
@@ -493,6 +537,9 @@ class HUSSHUSSDetector:
                 else:
                     self.last_feedback = "WAITING FOR POSE"
                     self.previous_wrists = {"Left": None, "Right": None}
+                    self.classifier_sequence.clear()
+                    self.classifier_scores.clear()
+                    self.trained_dab = False
 
                 self.draw_hud(frame, now, fps)
                 cv2.imshow(window_name, frame)
